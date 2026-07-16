@@ -1,0 +1,116 @@
+// Package caddy manages only GatePass-owned Caddy snippets. It never replaces a user's Caddyfile.
+package caddy
+
+import (
+	"context"
+	"fmt"
+	"github.com/gatepass/gatepass/internal/config"
+	"github.com/gatepass/gatepass/internal/proxy"
+	"github.com/gatepass/gatepass/internal/state"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+type Provider struct {
+	Config config.Proxy
+	Binary string
+}
+
+func New(c config.Proxy) *Provider { return &Provider{Config: c, Binary: "caddy"} }
+func (p *Provider) ID() string     { return "caddy" }
+func (p *Provider) PlanCreate(_ context.Context, sh state.Share, svc state.Service) ([]proxy.Change, error) {
+	if sh.Hostname == "" || svc.URL == "" {
+		return nil, fmt.Errorf("hostname and upstream are required")
+	}
+	return []proxy.Change{{Description: "write managed Caddy snippet for " + sh.Hostname}, {Description: "validate and gracefully reload Caddy"}}, nil
+}
+func (p *Provider) file(sh state.Share) string {
+	return filepath.Join(p.Config.ManagedDirectory, "share_"+sh.ID+".caddy")
+}
+func (p *Provider) ApplyCreate(ctx context.Context, sh state.Share, svc state.Service) (proxy.Result, error) {
+	if err := os.MkdirAll(p.Config.ManagedDirectory, 0750); err != nil {
+		return proxy.Result{}, err
+	}
+	path := p.file(sh)
+	if err := atomic(path, []byte(p.render(sh, svc)), 0640); err != nil {
+		return proxy.Result{}, err
+	}
+	if err := p.validate(ctx); err != nil {
+		_ = os.Remove(path)
+		return proxy.Result{}, fmt.Errorf("Caddy validation failed; snippet removed: %w", err)
+	}
+	if err := p.reload(ctx); err != nil {
+		return proxy.Result{}, fmt.Errorf("Caddy reload failed: %w", err)
+	}
+	return proxy.Result{ResourceID: path}, nil
+}
+func (p *Provider) ApplyRemove(ctx context.Context, sh state.Share) error {
+	path := p.file(sh)
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := p.validate(ctx); err != nil {
+		return err
+	}
+	return p.reload(ctx)
+}
+func (p *Provider) Verify(_ context.Context, sh state.Share) error {
+	if _, err := os.Stat(p.file(sh)); err != nil {
+		return fmt.Errorf("managed Caddy route missing: %w", err)
+	}
+	return nil
+}
+func (p *Provider) validate(ctx context.Context) error {
+	if p.Config.Caddyfile == "" {
+		return fmt.Errorf("caddyfile is required")
+	}
+	cmd := exec.CommandContext(ctx, p.Binary, "validate", "--config", p.Config.Caddyfile, "--adapter", "caddyfile")
+	out, e := cmd.CombinedOutput()
+	if e != nil {
+		return fmt.Errorf("%w: %s", e, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+func (p *Provider) reload(ctx context.Context) error {
+	cmd := exec.CommandContext(ctx, p.Binary, "reload", "--config", p.Config.Caddyfile, "--adapter", "caddyfile")
+	out, e := cmd.CombinedOutput()
+	if e != nil {
+		return fmt.Errorf("%w: %s", e, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+func (p *Provider) render(sh state.Share, svc state.Service) string {
+	return fmt.Sprintf(`# GatePass-owned route. Do not edit; GatePass removes it on revocation.
+%s {
+	request_header -X-GatePass-User
+	request_header -X-GatePass-Session
+	request_header -X-Forwarded-User
+	request_header -X-Forwarded-Email
+	request_header -Remote-User
+	@gatepass_internal path /_gatepass/*
+	handle @gatepass_internal {
+		reverse_proxy %s
+	}
+	forward_auth %s {
+		uri /_gatepass/auth
+		copy_headers X-GatePass-User X-GatePass-Session
+	}
+	header {
+		-X-GatePass-User
+		-X-GatePass-Session
+		-X-Forwarded-User
+		-Remote-User
+	}
+	reverse_proxy %s
+}
+`, sh.Hostname, p.Config.AuthorizationUpstream, p.Config.AuthorizationUpstream, svc.URL)
+}
+func atomic(path string, b []byte, mode os.FileMode) error {
+	tmp := path + ".tmp"
+	if e := os.WriteFile(tmp, b, mode); e != nil {
+		return e
+	}
+	return os.Rename(tmp, path)
+}

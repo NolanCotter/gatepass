@@ -1,0 +1,6 @@
+/bin/
+/gatepass
+/gatepass.exe
+*.db
+*.db-shm
+*.db-wal

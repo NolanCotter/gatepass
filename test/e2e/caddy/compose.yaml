@@ -1,0 +1,16 @@
+services:
+  private-web:
+    image: nginx:alpine
+    networks: [private]
+  caddy:
+    image: caddy:2-alpine
+    ports: ["8080:80"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - gatepass-routes:/etc/caddy/gatepass
+    networks: [private]
+volumes:
+  gatepass-routes:
+networks:
+  private:
+    internal: true

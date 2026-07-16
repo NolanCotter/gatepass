@@ -1,0 +1,12 @@
+version: 2
+builds:
+  - main: ./cmd/gatepass
+    binary: gatepass
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+archives:
+  - format_overrides:
+      - goos: windows
+        format: zip
+checksum:
+  name_template: checksums.txt

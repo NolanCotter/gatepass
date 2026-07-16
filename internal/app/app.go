@@ -1,0 +1,382 @@
+// Package app wires command interfaces to GatePass domain services.
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/gatepass/gatepass/internal/access"
+	"github.com/gatepass/gatepass/internal/auth"
+	"github.com/gatepass/gatepass/internal/config"
+	"github.com/gatepass/gatepass/internal/discovery"
+	"github.com/gatepass/gatepass/internal/integrations/proxy/caddy"
+	"github.com/gatepass/gatepass/internal/networking"
+	"github.com/gatepass/gatepass/internal/state"
+	"github.com/gatepass/gatepass/internal/tui"
+	"github.com/spf13/cobra"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+type App struct {
+	root                         *cobra.Command
+	configPath                   string
+	json, dryRun, nonInteractive bool
+	cfg                          config.Config
+	store                        *state.Store
+}
+
+func New() *App {
+	a := &App{configPath: config.DefaultPath()}
+	r := &cobra.Command{Use: "gatepass", Short: "Secure, temporary access for private services", SilenceUsage: true, Version: "0.1.0", PersistentPreRunE: a.open}
+	r.PersistentFlags().StringVar(&a.configPath, "config", a.configPath, "configuration file")
+	r.PersistentFlags().BoolVar(&a.json, "json", false, "write machine-readable output")
+	r.PersistentFlags().BoolVar(&a.dryRun, "dry-run", false, "plan changes without applying")
+	r.PersistentFlags().BoolVar(&a.nonInteractive, "non-interactive", false, "never prompt")
+	r.AddCommand(a.initCmd(), a.services(), a.shares(), a.daemon(), a.status(), a.database(), a.discover(), a.version())
+	r.RunE = func(cmd *cobra.Command, args []string) error {
+		ss, e := a.store.Shares(cmd.Context())
+		if e != nil {
+			return e
+		}
+		return tui.Run(cmd.OutOrStdout(), ss)
+	}
+	a.root = r
+	return a
+}
+func (a *App) ExecuteContext(ctx context.Context) error {
+	defer func() {
+		if a.store != nil {
+			_ = a.store.Close()
+		}
+	}()
+	return a.root.ExecuteContext(ctx)
+}
+func (a *App) open(_ *cobra.Command, _ []string) error {
+	c, e := config.Load(a.configPath)
+	if e != nil {
+		return fmt.Errorf("invalid configuration: %w (run gatepass init)", e)
+	}
+	a.cfg = c
+	if e = os.MkdirAll(c.Installation.DataDirectory, 0700); e != nil {
+		return e
+	}
+	s, e := state.Open(filepath.Join(c.Installation.DataDirectory, "gatepass.db"))
+	if e != nil {
+		return e
+	}
+	a.store = s
+	return nil
+}
+func (a *App) initCmd() *cobra.Command {
+	return &cobra.Command{Use: "init", Short: "write a secure default configuration", PersistentPreRunE: func(*cobra.Command, []string) error { return nil }, RunE: func(cmd *cobra.Command, args []string) error {
+		if _, e := os.Stat(a.configPath); e == nil {
+			return fmt.Errorf("configuration already exists: %s", a.configPath)
+		}
+		c := config.Default()
+		if e := config.Save(a.configPath, c); e != nil {
+			return e
+		}
+		fmt.Fprintln(cmd.OutOrStdout(), "Created", a.configPath)
+		return nil
+	}}
+}
+func (a *App) version() *cobra.Command {
+	return &cobra.Command{Use: "version", PersistentPreRunE: func(*cobra.Command, []string) error { return nil }, Run: func(c *cobra.Command, _ []string) { fmt.Fprintln(c.OutOrStdout(), "gatepass 0.1.0") }}
+}
+func (a *App) services() *cobra.Command {
+	r := &cobra.Command{Use: "services", Short: "manage eligible private services"}
+	add := &cobra.Command{Use: "add", Short: "add a manually configured HTTP service", RunE: func(c *cobra.Command, _ []string) error {
+		name, _ := c.Flags().GetString("name")
+		raw, _ := c.Flags().GetString("url")
+		allow, _ := c.Flags().GetBool("allow-private")
+		u, e := networking.ValidateUpstream(raw, allow, false)
+		if e != nil {
+			return e
+		}
+		if strings.TrimSpace(name) == "" {
+			return errors.New("--name is required")
+		}
+		id, e := auth.NewToken(9)
+		if e != nil {
+			return e
+		}
+		v := state.Service{ID: id, Name: name, URL: u.String(), Source: "manual", CreatedAt: time.Now()}
+		if e = a.store.AddService(c.Context(), v); e != nil {
+			return e
+		}
+		return a.output(c, v)
+	}}
+	add.Flags().String("name", "", "service display name")
+	add.Flags().String("url", "", "upstream HTTP URL")
+	add.Flags().Bool("allow-private", true, "allow RFC1918 private service addresses")
+	list := &cobra.Command{Use: "list", RunE: func(c *cobra.Command, _ []string) error {
+		v, e := a.store.Services(c.Context())
+		if e != nil {
+			return e
+		}
+		return a.output(c, v)
+	}}
+	r.AddCommand(add, list)
+	return r
+}
+func (a *App) discover() *cobra.Command {
+	return &cobra.Command{Use: "discover", Short: "list Docker HTTP service candidates without exposing them", RunE: func(c *cobra.Command, _ []string) error {
+		v, e := discovery.Docker(c.Context())
+		if e != nil {
+			return fmt.Errorf("Docker discovery failed: %w", e)
+		}
+		return a.output(c, v)
+	}}
+}
+func (a *App) shares() *cobra.Command {
+	r := &cobra.Command{Use: "shares", Aliases: []string{"share"}, Short: "create and manage temporary shares"}
+	create := &cobra.Command{Use: "create", Short: "create a protected Caddy route", RunE: a.createShare}
+	create.Flags().String("service", "", "service ID")
+	create.Flags().String("hostname", "", "public hostname")
+	create.Flags().String("expires", "", "duration until automatic revocation")
+	create.Flags().Int("maximum-devices", 0, "maximum concurrent device sessions")
+	create.Flags().Int("maximum-uses", 0, "maximum successful code redemptions (0 is unlimited)")
+	create.Flags().StringSlice("allowed-cidr", nil, "allowed source CIDR (repeatable)")
+	create.Flags().Bool("approve", false, "confirm route creation")
+	list := &cobra.Command{Use: "list", RunE: func(c *cobra.Command, _ []string) error {
+		v, e := a.store.Shares(c.Context())
+		if e != nil {
+			return e
+		}
+		return a.output(c, v)
+	}}
+	show := &cobra.Command{Use: "show <id>", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, x []string) error {
+		v, e := a.store.Share(c.Context(), x[0])
+		if e != nil {
+			return e
+		}
+		return a.output(c, v)
+	}}
+	revoke := &cobra.Command{Use: "revoke <id>", Args: cobra.ExactArgs(1), RunE: a.revokeShare}
+	extend := &cobra.Command{Use: "extend <id>", Args: cobra.ExactArgs(1), RunE: a.extendShare}
+	extend.Flags().String("duration", "", "extension duration")
+	rotate := &cobra.Command{Use: "rotate-code <id>", Args: cobra.ExactArgs(1), RunE: a.rotate}
+	rotate.Flags().Bool("revoke-sessions", false, "invalidate all existing sessions")
+	sessions := &cobra.Command{Use: "sessions <id>", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, x []string) error {
+		v, e := a.store.Sessions(c.Context(), x[0])
+		if e != nil {
+			return e
+		}
+		return a.output(c, v)
+	}}
+	revokeSession := &cobra.Command{Use: "revoke-session <share-id> <session-id>", Args: cobra.ExactArgs(2), RunE: func(c *cobra.Command, x []string) error { return a.store.RevokeSession(c.Context(), x[1]) }}
+	r.AddCommand(create, list, show, revoke, extend, rotate, sessions, revokeSession)
+	return r
+}
+func (a *App) createShare(c *cobra.Command, _ []string) error {
+	serviceID, _ := c.Flags().GetString("service")
+	host, _ := c.Flags().GetString("hostname")
+	expiresRaw, _ := c.Flags().GetString("expires")
+	max, _ := c.Flags().GetInt("maximum-devices")
+	uses, _ := c.Flags().GetInt("maximum-uses")
+	cidrs, _ := c.Flags().GetStringSlice("allowed-cidr")
+	approve, _ := c.Flags().GetBool("approve")
+	if serviceID == "" || host == "" {
+		return errors.New("--service and --hostname are required")
+	}
+	if a.nonInteractive && !approve {
+		return errors.New("--approve is required with --non-interactive")
+	}
+	svc, e := a.store.Service(c.Context(), serviceID)
+	if e != nil {
+		return e
+	}
+	if svc.Sensitive {
+		return errors.New("service is classified sensitive; sharing is blocked")
+	}
+	d := durationOr(expiresRaw, a.cfg.Shares.DefaultExpiration)
+	if d <= 0 {
+		return errors.New("--expires must be positive")
+	}
+	if max == 0 {
+		max = a.cfg.Shares.DefaultMaximumDevices
+	}
+	for _, v := range cidrs {
+		if _, e := netip.ParsePrefix(v); e != nil {
+			return fmt.Errorf("--allowed-cidr: %w", e)
+		}
+	}
+	if uses < 0 {
+		return errors.New("--maximum-uses cannot be negative")
+	}
+	id, e := auth.NewToken(9)
+	if e != nil {
+		return e
+	}
+	code, e := auth.NewCode()
+	if e != nil {
+		return e
+	}
+	hash, e := auth.HashCode(code)
+	if e != nil {
+		return e
+	}
+	sh := state.Share{ID: id, ServiceID: svc.ID, Hostname: strings.ToLower(host), Status: "pending", CredentialHash: hash, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(d), MaximumDevices: max, AllowedCIDRs: cidrs, RequireHTTPS: a.cfg.Shares.RequireHTTPS}
+	if uses > 0 {
+		sh.MaximumUses = &uses
+	}
+	p := caddy.New(a.cfg.Proxy)
+	if _, e := p.PlanCreate(c.Context(), sh, svc); e != nil {
+		return e
+	}
+	if a.dryRun {
+		return a.output(c, map[string]any{"plan": "create protected Caddy route", "share": sh})
+	}
+	if e = a.store.CreateShare(c.Context(), sh, filepath.Join(a.cfg.Proxy.ManagedDirectory, "share_"+id+".caddy")); e != nil {
+		return e
+	}
+	if _, e = p.ApplyCreate(c.Context(), sh, svc); e != nil {
+		_ = a.store.SetShareStatus(c.Context(), id, "failed")
+		return fmt.Errorf("apply failed and persisted share marked failed: %w", e)
+	}
+	if e = p.Verify(c.Context(), sh); e != nil {
+		_ = p.ApplyRemove(c.Context(), sh)
+		_ = a.store.SetShareStatus(c.Context(), id, "failed")
+		return fmt.Errorf("verification failed; route rollback attempted: %w", e)
+	}
+	if e = a.store.SetShareStatus(c.Context(), id, "active"); e != nil {
+		return e
+	}
+	_ = a.store.Audit(c.Context(), state.AuditEvent{Type: "share_created", ShareID: id, ServiceID: svc.ID, Result: "success", Actor: "operator", Metadata: "{}"})
+	return a.output(c, map[string]any{"id": id, "url": "https://" + sh.Hostname, "access_code": code, "expires_at": sh.ExpiresAt})
+}
+func (a *App) revokeShare(c *cobra.Command, x []string) error {
+	sh, e := a.store.Share(c.Context(), x[0])
+	if e != nil {
+		return e
+	}
+	if a.dryRun {
+		return a.output(c, map[string]string{"plan": "remove " + sh.Hostname})
+	}
+	if e = caddy.New(a.cfg.Proxy).ApplyRemove(c.Context(), sh); e != nil {
+		return e
+	}
+	if e = a.store.RevokeShare(c.Context(), sh.ID); e != nil {
+		return e
+	}
+	return a.store.Audit(c.Context(), state.AuditEvent{Type: "share_revoked", ShareID: sh.ID, Result: "success", Actor: "operator", Metadata: "{}"})
+}
+func (a *App) extendShare(c *cobra.Command, x []string) error {
+	dRaw, _ := c.Flags().GetString("duration")
+	d := durationOr(dRaw, "")
+	if d <= 0 {
+		return errors.New("--duration must be positive")
+	}
+	sh, e := a.store.Share(c.Context(), x[0])
+	if e != nil {
+		return e
+	}
+	if sh.Status != "active" {
+		return errors.New("only active shares can be extended")
+	}
+	return a.store.ExtendShare(c.Context(), sh.ID, sh.ExpiresAt.Add(d))
+}
+func (a *App) rotate(c *cobra.Command, x []string) error {
+	code, e := auth.NewCode()
+	if e != nil {
+		return e
+	}
+	hash, e := auth.HashCode(code)
+	if e != nil {
+		return e
+	}
+	revoke, _ := c.Flags().GetBool("revoke-sessions")
+	if e = a.store.RotateCredential(c.Context(), x[0], hash, revoke); e != nil {
+		return e
+	}
+	return a.output(c, map[string]string{"access_code": code})
+}
+func (a *App) daemon() *cobra.Command {
+	return &cobra.Command{Use: "daemon", Short: "serve authorization and revoke expired shares", RunE: func(c *cobra.Command, _ []string) error {
+		errc := make(chan error, 1)
+		go func() { errc <- a.ServeAuthorization(c.Context()) }()
+		for {
+			if e := a.cleanup(c.Context()); e != nil {
+				fmt.Fprintln(c.ErrOrStderr(), "cleanup:", e)
+			}
+			select {
+			case e := <-errc:
+				return e
+			case <-c.Context().Done():
+				return c.Context().Err()
+			case <-time.After(30 * time.Second):
+			}
+		}
+	}}
+}
+func (a *App) cleanup(ctx context.Context) error {
+	shares, e := a.store.Expired(ctx, time.Now())
+	if e != nil {
+		return e
+	}
+	for _, sh := range shares {
+		if e := caddy.New(a.cfg.Proxy).ApplyRemove(ctx, sh); e != nil {
+			return e
+		}
+		if e = a.store.RevokeShare(ctx, sh.ID); e != nil {
+			return e
+		}
+		_ = a.store.Audit(ctx, state.AuditEvent{Type: "share_expired", ShareID: sh.ID, Result: "success", Actor: "daemon", Metadata: "{}"})
+	}
+	return nil
+}
+func (a *App) status() *cobra.Command {
+	return &cobra.Command{Use: "status", RunE: func(c *cobra.Command, _ []string) error {
+		v, e := a.store.Shares(c.Context())
+		if e != nil {
+			return e
+		}
+		return a.output(c, map[string]any{"shares": v, "authorization": "configured"})
+	}}
+}
+func (a *App) database() *cobra.Command {
+	r := &cobra.Command{Use: "database"}
+	r.AddCommand(&cobra.Command{Use: "verify", RunE: func(c *cobra.Command, _ []string) error { return a.store.Integrity(c.Context()) }})
+	return r
+}
+func (a *App) output(c *cobra.Command, v any) error {
+	if a.json {
+		return json.NewEncoder(c.OutOrStdout()).Encode(v)
+	}
+	b, e := json.MarshalIndent(v, "", "  ")
+	if e != nil {
+		return e
+	}
+	_, e = fmt.Fprintln(c.OutOrStdout(), string(b))
+	return e
+}
+func durationOr(raw, def string) time.Duration {
+	if raw == "" {
+		raw = def
+	}
+	d, _ := time.ParseDuration(raw)
+	return d
+}
+func (a *App) ServeAuthorization(ctx context.Context) error {
+	server := &http.Server{Addr: fmt.Sprintf("%s:%d", a.cfg.Installation.ListenAddress, a.cfg.Installation.ListenPort), Handler: access.New(a.store, a.cfg).Handler(), ReadHeaderTimeout: 5 * time.Second}
+	go func() { <-ctx.Done(); _ = server.Shutdown(context.Background()) }()
+	return server.ListenAndServe()
+}
+func ExitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	if strings.Contains(err.Error(), "invalid configuration") {
+		return 2
+	}
+	if strings.Contains(err.Error(), "verification") {
+		return 7
+	}
+	return 1
+}

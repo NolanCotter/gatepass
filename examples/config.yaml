@@ -1,0 +1,26 @@
+version: 1
+installation:
+  timezone: America/Vancouver
+  data_directory: /var/lib/gatepass
+  listen_address: 127.0.0.1
+  listen_port: 8787
+proxy:
+  provider: caddy
+  mode: existing
+  caddyfile: /etc/caddy/Caddyfile
+  managed_directory: /etc/caddy/gatepass
+  authorization_upstream: http://127.0.0.1:8787
+security:
+  trusted_proxies: [127.0.0.1/32]
+  default_session_duration: 2h
+  default_idle_timeout: 30m
+  access_code_attempt_limit: 8
+  lockout_duration: 15m
+shares:
+  default_expiration: 4h
+  default_maximum_devices: 2
+  require_https: true
+discovery:
+  docker: true
+  allow_manual_services: true
+  blocked_service_types: [database, docker-socket, router-admin]
