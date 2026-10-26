@@ -2,62 +2,101 @@
 package caddy
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
-	"github.com/gatepass/gatepass/internal/config"
-	"github.com/gatepass/gatepass/internal/proxy"
-	"github.com/gatepass/gatepass/internal/state"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/gatepass/gatepass/internal/config"
+	"github.com/gatepass/gatepass/internal/proxy"
+	"github.com/gatepass/gatepass/internal/state"
 )
 
 type Provider struct {
 	Config config.Proxy
 	Binary string
+	API    *API
 }
 
-func New(c config.Proxy) *Provider { return &Provider{Config: c, Binary: "caddy"} }
-func (p *Provider) ID() string     { return "caddy" }
+func New(c config.Proxy) *Provider {
+	return &Provider{Config: c, Binary: "caddy", API: NewAPI(c.AdminAPI)}
+}
+func (p *Provider) ID() string { return "caddy" }
 func (p *Provider) PlanCreate(_ context.Context, sh state.Share, svc state.Service) ([]proxy.Change, error) {
 	if sh.Hostname == "" || svc.URL == "" {
 		return nil, fmt.Errorf("hostname and upstream are required")
 	}
 	return []proxy.Change{{Description: "write managed Caddy snippet for " + sh.Hostname}, {Description: "validate and gracefully reload Caddy"}}, nil
 }
-func (p *Provider) file(sh state.Share) string {
+
+// Path returns the managed snippet path for a share.
+func (p *Provider) Path(sh state.Share) string {
 	return filepath.Join(p.Config.ManagedDirectory, "share_"+sh.ID+".caddy")
 }
-func (p *Provider) ApplyCreate(ctx context.Context, sh state.Share, svc state.Service) (proxy.Result, error) {
+
+// Snippet returns the desired managed snippet content for a share.
+func (p *Provider) Snippet(sh state.Share, svc state.Service) string {
+	return p.render(sh, svc)
+}
+
+// Write atomically writes a share's snippet without validating or reloading Caddy.
+func (p *Provider) Write(sh state.Share, svc state.Service) error {
 	if err := os.MkdirAll(p.Config.ManagedDirectory, 0750); err != nil {
-		return proxy.Result{}, err
+		return err
 	}
-	path := p.file(sh)
-	if err := atomic(path, []byte(p.render(sh, svc)), 0640); err != nil {
+	return atomic(p.Path(sh), []byte(p.render(sh, svc)), 0640)
+}
+
+// Validate checks the configured Caddyfile with the Caddy binary.
+func (p *Provider) Validate(ctx context.Context) error {
+	return p.validate(ctx)
+}
+
+// Reload applies the adapted Caddyfile through the admin JSON API when configured,
+// otherwise it invokes the Caddy binary's reload command.
+func (p *Provider) Reload(ctx context.Context) error {
+	if p.API != nil {
+		adapted, err := p.adapt(ctx)
+		if err != nil {
+			return fmt.Errorf("Caddy config adaptation failed: %w", err)
+		}
+		if err := p.API.Load(ctx, adapted); err != nil {
+			return fmt.Errorf("Caddy admin API reload failed: %w", err)
+		}
+		return nil
+	}
+	return p.reloadBinary(ctx)
+}
+
+func (p *Provider) ApplyCreate(ctx context.Context, sh state.Share, svc state.Service) (proxy.Result, error) {
+	if err := p.Write(sh, svc); err != nil {
 		return proxy.Result{}, err
 	}
 	if err := p.validate(ctx); err != nil {
-		_ = os.Remove(path)
+		_ = os.Remove(p.Path(sh))
 		return proxy.Result{}, fmt.Errorf("Caddy validation failed; snippet removed: %w", err)
 	}
-	if err := p.reload(ctx); err != nil {
+	if err := p.Reload(ctx); err != nil {
 		return proxy.Result{}, fmt.Errorf("Caddy reload failed: %w", err)
 	}
-	return proxy.Result{ResourceID: path}, nil
+	return proxy.Result{ResourceID: p.Path(sh)}, nil
 }
 func (p *Provider) ApplyRemove(ctx context.Context, sh state.Share) error {
-	path := p.file(sh)
+	path := p.Path(sh)
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	if err := p.validate(ctx); err != nil {
 		return err
 	}
-	return p.reload(ctx)
+	return p.Reload(ctx)
 }
 func (p *Provider) Verify(_ context.Context, sh state.Share) error {
-	if _, err := os.Stat(p.file(sh)); err != nil {
+	if _, err := os.Stat(p.Path(sh)); err != nil {
 		return fmt.Errorf("managed Caddy route missing: %w", err)
 	}
 	return nil
@@ -73,7 +112,23 @@ func (p *Provider) validate(ctx context.Context) error {
 	}
 	return nil
 }
-func (p *Provider) reload(ctx context.Context) error {
+func (p *Provider) adapt(ctx context.Context) ([]byte, error) {
+	if p.Config.Caddyfile == "" {
+		return nil, fmt.Errorf("caddyfile is required")
+	}
+	cmd := exec.CommandContext(ctx, p.Binary, "adapt", "--config", p.Config.Caddyfile, "--adapter", "caddyfile")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	if !json.Valid(out) {
+		return nil, fmt.Errorf("caddy adapt returned invalid JSON")
+	}
+	return out, nil
+}
+func (p *Provider) reloadBinary(ctx context.Context) error {
 	cmd := exec.CommandContext(ctx, p.Binary, "reload", "--config", p.Config.Caddyfile, "--adapter", "caddyfile")
 	out, e := cmd.CombinedOutput()
 	if e != nil {

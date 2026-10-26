@@ -1,10 +1,18 @@
 package caddy
 
 import (
-	"github.com/gatepass/gatepass/internal/config"
-	"github.com/gatepass/gatepass/internal/state"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/gatepass/gatepass/internal/config"
+	"github.com/gatepass/gatepass/internal/state"
 )
 
 func TestRouteStripsSpoofedHeaders(t *testing.T) {
@@ -15,4 +23,156 @@ func TestRouteStripsSpoofedHeaders(t *testing.T) {
 			t.Fatalf("missing %s", s)
 		}
 	}
+}
+
+func TestAPIConfigAndLoad(t *testing.T) {
+	var loaded string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/config/":
+			_, _ = w.Write([]byte(`{"apps":{"http":{}}}`))
+		case "/load":
+			body, _ := io.ReadAll(r.Body)
+			loaded = string(body)
+			if r.Header.Get("Content-Type") != "application/json" {
+				t.Errorf("content type = %q", r.Header.Get("Content-Type"))
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	api := NewAPI(server.URL)
+	cfg, err := api.Config(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(cfg), "apps") {
+		t.Fatalf("config = %s", cfg)
+	}
+	if err := api.Load(context.Background(), []byte(`{"admin":{"listen":"localhost:2019"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(loaded, "localhost:2019") {
+		t.Fatalf("loaded = %q", loaded)
+	}
+}
+
+func TestAPIErrors(t *testing.T) {
+	if NewAPI("") != nil {
+		t.Fatal("empty admin API should be disabled")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+	if err := NewAPI(server.URL).Ping(context.Background()); err == nil || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("expected status error, got %v", err)
+	}
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("not json"))
+	}))
+	t.Cleanup(bad.Close)
+	if _, err := NewAPI(bad.URL).Config(context.Background()); err == nil {
+		t.Fatal("expected invalid JSON error")
+	}
+	if err := NewAPI(server.URL).Load(context.Background(), []byte("{")); err == nil {
+		t.Fatal("expected invalid JSON load error")
+	}
+}
+
+func TestApplyCreateWritesValidatesAndReloads(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as a fake caddy binary")
+	}
+	dir := t.TempDir()
+	caddyfile := filepath.Join(dir, "Caddyfile")
+	if err := os.WriteFile(caddyfile, []byte("import "+filepath.Join(dir, "snippets", "*.caddy")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	script := fakeCaddy(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/load" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(server.Close)
+	p := New(config.Proxy{Caddyfile: caddyfile, ManagedDirectory: filepath.Join(dir, "snippets"), AuthorizationUpstream: "http://127.0.0.1:8787", AdminAPI: server.URL})
+	p.Binary = script
+	sh := state.Share{ID: "share1", Hostname: "app.example.com"}
+	svc := state.Service{ID: "svc", URL: "http://10.0.0.2:3000"}
+	if _, err := p.ApplyCreate(context.Background(), sh, svc); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(p.Path(sh))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "app.example.com") {
+		t.Fatalf("unexpected snippet: %s", data)
+	}
+	if err := p.Verify(context.Background(), sh); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ApplyRemove(context.Background(), sh); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(p.Path(sh)); !os.IsNotExist(err) {
+		t.Fatalf("snippet should be removed: %v", err)
+	}
+}
+
+func TestReloadFallsBackToBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as a fake caddy binary")
+	}
+	dir := t.TempDir()
+	caddyfile := filepath.Join(dir, "Caddyfile")
+	if err := os.WriteFile(caddyfile, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := New(config.Proxy{Caddyfile: caddyfile, AdminAPI: ""})
+	p.Binary = fakeCaddy(t)
+	if err := p.Reload(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReloadReportsAdminAPIErrors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script as a fake caddy binary")
+	}
+	dir := t.TempDir()
+	caddyfile := filepath.Join(dir, "Caddyfile")
+	if err := os.WriteFile(caddyfile, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "reload failed", http.StatusBadRequest)
+	}))
+	t.Cleanup(server.Close)
+	p := New(config.Proxy{Caddyfile: caddyfile, AdminAPI: server.URL})
+	p.Binary = fakeCaddy(t)
+	if err := p.Reload(context.Background()); err == nil || !strings.Contains(err.Error(), "reload failed") {
+		t.Fatalf("expected admin API error, got %v", err)
+	}
+}
+
+func fakeCaddy(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "caddy")
+	script := `#!/bin/sh
+case "$1" in
+  adapt) printf '%s' '{"apps":{"http":{}}}'; exit 0 ;;
+  validate|reload) exit 0 ;;
+esac
+exit 2
+`
+	if err := os.WriteFile(path, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
