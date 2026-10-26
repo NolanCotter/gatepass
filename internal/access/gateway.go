@@ -79,6 +79,13 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/_gatepass/access/"+sh.ID, http.StatusFound)
 		return
 	}
+	now := time.Now()
+	if idle := duration(s.config.Security.DefaultIdleTimeout); idle > 0 && now.Sub(session.LastActive) > idle {
+		_ = s.store.RevokeSession(r.Context(), session.ID)
+		http.Redirect(w, r, "/_gatepass/access/"+sh.ID, http.StatusFound)
+		return
+	}
+	_ = s.store.TouchSession(r.Context(), session.ID, now)
 	w.Header().Set("X-GatePass-User", "share-"+sh.ID)
 	w.Header().Set("X-GatePass-Session", session.ID)
 	w.WriteHeader(http.StatusNoContent)
