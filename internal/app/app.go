@@ -14,6 +14,7 @@ import (
 	"github.com/gatepass/gatepass/internal/networking"
 	"github.com/gatepass/gatepass/internal/state"
 	"github.com/gatepass/gatepass/internal/tui"
+	"github.com/gatepass/gatepass/internal/version"
 	"github.com/spf13/cobra"
 	"net/http"
 	"net/netip"
@@ -33,7 +34,7 @@ type App struct {
 
 func New() *App {
 	a := &App{configPath: config.DefaultPath()}
-	r := &cobra.Command{Use: "gatepass", Short: "Secure, temporary access for private services", SilenceUsage: true, Version: "0.1.0", PersistentPreRunE: a.open}
+	r := &cobra.Command{Use: "gatepass", Short: "Secure, temporary access for private services", SilenceUsage: true, Version: version.Version, PersistentPreRunE: a.open}
 	r.PersistentFlags().StringVar(&a.configPath, "config", a.configPath, "configuration file")
 	r.PersistentFlags().BoolVar(&a.json, "json", false, "write machine-readable output")
 	r.PersistentFlags().BoolVar(&a.dryRun, "dry-run", false, "plan changes without applying")
@@ -87,11 +88,14 @@ func (a *App) initCmd() *cobra.Command {
 	}}
 }
 func (a *App) version() *cobra.Command {
-	return &cobra.Command{Use: "version", PersistentPreRunE: func(*cobra.Command, []string) error { return nil }, Run: func(c *cobra.Command, _ []string) { fmt.Fprintln(c.OutOrStdout(), "gatepass 0.1.0") }}
+	return &cobra.Command{Use: "version", PersistentPreRunE: func(*cobra.Command, []string) error { return nil }, Run: func(c *cobra.Command, _ []string) { fmt.Fprintln(c.OutOrStdout(), "gatepass "+version.Version) }}
 }
 func (a *App) services() *cobra.Command {
 	r := &cobra.Command{Use: "services", Short: "manage eligible private services"}
 	add := &cobra.Command{Use: "add", Short: "add a manually configured HTTP service", RunE: func(c *cobra.Command, _ []string) error {
+		if !a.cfg.Discovery.AllowManualServices {
+			return errors.New("manual service registration is disabled by discovery.allow_manual_services")
+		}
 		name, _ := c.Flags().GetString("name")
 		raw, _ := c.Flags().GetString("url")
 		allow, _ := c.Flags().GetBool("allow-private")
@@ -127,12 +131,32 @@ func (a *App) services() *cobra.Command {
 }
 func (a *App) discover() *cobra.Command {
 	return &cobra.Command{Use: "discover", Short: "list Docker HTTP service candidates without exposing them", RunE: func(c *cobra.Command, _ []string) error {
-		v, e := discovery.Docker(c.Context())
+		if !a.cfg.Discovery.Docker {
+			return errors.New("Docker discovery is disabled by discovery.docker")
+		}
+		v, e := discovery.Docker(c.Context(), a.cfg.Discovery.DockerSocket)
 		if e != nil {
 			return fmt.Errorf("Docker discovery failed: %w", e)
 		}
+		for i := range v {
+			if a.blockedServiceType(v[i].Type) {
+				v[i].Sensitive = true
+			}
+		}
 		return a.output(c, v)
 	}}
+}
+func (a *App) blockedServiceType(kind string) bool {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	if kind == "" {
+		return false
+	}
+	for _, blocked := range a.cfg.Discovery.BlockedServiceTypes {
+		if kind == strings.ToLower(strings.TrimSpace(blocked)) {
+			return true
+		}
+	}
+	return false
 }
 func (a *App) shares() *cobra.Command {
 	r := &cobra.Command{Use: "shares", Aliases: []string{"share"}, Short: "create and manage temporary shares"}
@@ -201,6 +225,9 @@ func (a *App) createShare(c *cobra.Command, _ []string) error {
 	}
 	if max == 0 {
 		max = a.cfg.Shares.DefaultMaximumDevices
+	}
+	if max < 0 {
+		return errors.New("--maximum-devices cannot be negative")
 	}
 	for _, v := range cidrs {
 		if _, e := netip.ParsePrefix(v); e != nil {
@@ -283,6 +310,13 @@ func (a *App) extendShare(c *cobra.Command, x []string) error {
 	return a.store.ExtendShare(c.Context(), sh.ID, sh.ExpiresAt.Add(d))
 }
 func (a *App) rotate(c *cobra.Command, x []string) error {
+	sh, e := a.store.Share(c.Context(), x[0])
+	if e != nil {
+		return e
+	}
+	if sh.Status != "active" {
+		return errors.New("only active shares can have their access code rotated")
+	}
 	code, e := auth.NewCode()
 	if e != nil {
 		return e
