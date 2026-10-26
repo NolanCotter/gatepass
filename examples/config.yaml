@@ -10,6 +10,7 @@ proxy:
   caddyfile: /etc/caddy/Caddyfile
   managed_directory: /etc/caddy/gatepass
   authorization_upstream: http://127.0.0.1:8787
+  admin_api: http://127.0.0.1:2019
 security:
   trusted_proxies: [127.0.0.1/32]
   default_session_duration: 2h
@@ -22,5 +23,6 @@ shares:
   require_https: true
 discovery:
   docker: true
+  docker_socket: /var/run/docker.sock
   allow_manual_services: true
   blocked_service_types: [database, docker-socket, router-admin]

@@ -4,6 +4,7 @@ package config
 import (
 	"fmt"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,6 +33,7 @@ type Proxy struct {
 	Caddyfile             string `yaml:"caddyfile"`
 	ManagedDirectory      string `yaml:"managed_directory"`
 	AuthorizationUpstream string `yaml:"authorization_upstream"`
+	AdminAPI              string `yaml:"admin_api"`
 }
 type Security struct {
 	TrustedProxies         []string `yaml:"trusted_proxies"`
@@ -47,12 +49,13 @@ type Shares struct {
 }
 type Discovery struct {
 	Docker              bool     `yaml:"docker"`
+	DockerSocket        string   `yaml:"docker_socket"`
 	AllowManualServices bool     `yaml:"allow_manual_services"`
 	BlockedServiceTypes []string `yaml:"blocked_service_types"`
 }
 
 func Default() Config {
-	return Config{Version: 1, Installation: Installation{Timezone: "America/Vancouver", DataDirectory: defaultDataDir(), ListenAddress: "127.0.0.1", ListenPort: 8787}, Proxy: Proxy{Provider: "caddy", Mode: "existing", Caddyfile: "/etc/caddy/Caddyfile", ManagedDirectory: "/etc/caddy/gatepass", AuthorizationUpstream: "http://127.0.0.1:8787"}, Security: Security{TrustedProxies: []string{"127.0.0.1/32"}, DefaultSessionDuration: "2h", DefaultIdleTimeout: "30m", AccessCodeAttemptLimit: 8, LockoutDuration: "15m"}, Shares: Shares{DefaultExpiration: "4h", DefaultMaximumDevices: 2, RequireHTTPS: true}, Discovery: Discovery{Docker: true, AllowManualServices: true, BlockedServiceTypes: []string{"database", "docker-socket", "router-admin"}}}
+	return Config{Version: 1, Installation: Installation{Timezone: "America/Vancouver", DataDirectory: defaultDataDir(), ListenAddress: "127.0.0.1", ListenPort: 8787}, Proxy: Proxy{Provider: "caddy", Mode: "existing", Caddyfile: "/etc/caddy/Caddyfile", ManagedDirectory: "/etc/caddy/gatepass", AuthorizationUpstream: "http://127.0.0.1:8787", AdminAPI: "http://127.0.0.1:2019"}, Security: Security{TrustedProxies: []string{"127.0.0.1/32"}, DefaultSessionDuration: "2h", DefaultIdleTimeout: "30m", AccessCodeAttemptLimit: 8, LockoutDuration: "15m"}, Shares: Shares{DefaultExpiration: "4h", DefaultMaximumDevices: 2, RequireHTTPS: true}, Discovery: Discovery{Docker: true, DockerSocket: "/var/run/docker.sock", AllowManualServices: true, BlockedServiceTypes: []string{"database", "docker-socket", "router-admin"}}}
 }
 func defaultDataDir() string {
 	if d, err := os.UserConfigDir(); err == nil {
@@ -101,8 +104,17 @@ func (c Config) Validate() error {
 	if c.Proxy.Provider != "caddy" {
 		return fmt.Errorf("proxy.provider: only caddy is supported in version 1")
 	}
-	if c.Proxy.Mode != "existing" && c.Proxy.Mode != "managed" {
-		return fmt.Errorf("proxy.mode: must be existing or managed")
+	if c.Proxy.Mode != "existing" {
+		return fmt.Errorf("proxy.mode: managed Caddy installation is not implemented; use existing")
+	}
+	if c.Proxy.AdminAPI != "" {
+		u, err := url.Parse(c.Proxy.AdminAPI)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("proxy.admin_api: must be an http(s) URL or empty")
+		}
+	}
+	if c.Discovery.Docker && strings.TrimSpace(c.Discovery.DockerSocket) == "" {
+		return fmt.Errorf("discovery.docker_socket: required when docker discovery is enabled")
 	}
 	for i, v := range c.Security.TrustedProxies {
 		if _, err := netip.ParsePrefix(v); err != nil {
