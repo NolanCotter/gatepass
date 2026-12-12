@@ -10,9 +10,11 @@ import (
 	"github.com/NolanCotter/gatepass/internal/auth"
 	"github.com/NolanCotter/gatepass/internal/config"
 	"github.com/NolanCotter/gatepass/internal/discovery"
+	"github.com/NolanCotter/gatepass/internal/doctor"
 	"github.com/NolanCotter/gatepass/internal/integrations/proxy/caddy"
 	"github.com/NolanCotter/gatepass/internal/networking"
 	"github.com/NolanCotter/gatepass/internal/state"
+	"github.com/NolanCotter/gatepass/internal/support"
 	"github.com/NolanCotter/gatepass/internal/tui"
 	"github.com/NolanCotter/gatepass/internal/version"
 	"github.com/spf13/cobra"
@@ -39,7 +41,7 @@ func New() *App {
 	r.PersistentFlags().BoolVar(&a.json, "json", false, "write machine-readable output")
 	r.PersistentFlags().BoolVar(&a.dryRun, "dry-run", false, "plan changes without applying")
 	r.PersistentFlags().BoolVar(&a.nonInteractive, "non-interactive", false, "never prompt")
-	r.AddCommand(a.initCmd(), a.services(), a.shares(), a.daemon(), a.status(), a.database(), a.discover(), a.version())
+	r.AddCommand(a.initCmd(), a.services(), a.shares(), a.daemon(), a.status(), a.database(), a.discover(), a.version(), a.supportBundle())
 	r.RunE = func(cmd *cobra.Command, args []string) error {
 		ss, e := a.store.Shares(cmd.Context())
 		if e != nil {
@@ -195,7 +197,21 @@ func (a *App) shares() *cobra.Command {
 		return a.output(c, v)
 	}}
 	revokeSession := &cobra.Command{Use: "revoke-session <share-id> <session-id>", Args: cobra.ExactArgs(2), RunE: func(c *cobra.Command, x []string) error { return a.store.RevokeSession(c.Context(), x[1]) }}
-	r.AddCommand(create, list, show, revoke, extend, rotate, sessions, revokeSession)
+	verify := &cobra.Command{Use: "verify <id>", Args: cobra.ExactArgs(1), Short: "verify the managed snippet and that the live route refuses unauthenticated requests", RunE: func(c *cobra.Command, x []string) error {
+		sh, e := a.store.Share(c.Context(), x[0])
+		if e != nil {
+			return e
+		}
+		p := caddy.New(a.cfg.Proxy)
+		if e := p.Verify(c.Context(), sh); e != nil {
+			return e
+		}
+		if e := p.VerifyRouteHTTP(c.Context(), sh); e != nil {
+			return e
+		}
+		return a.output(c, map[string]any{"id": sh.ID, "hostname": sh.Hostname, "snippet": "ok", "route_http": "ok (401/403 from auth gateway)"})
+	}}
+	r.AddCommand(create, list, show, revoke, extend, rotate, sessions, revokeSession, verify)
 	return r
 }
 func (a *App) createShare(c *cobra.Command, _ []string) error {
@@ -378,6 +394,24 @@ func (a *App) database() *cobra.Command {
 	r := &cobra.Command{Use: "database"}
 	r.AddCommand(&cobra.Command{Use: "verify", RunE: func(c *cobra.Command, _ []string) error { return a.store.Integrity(c.Context()) }})
 	return r
+}
+func (a *App) supportBundle() *cobra.Command {
+	return &cobra.Command{Use: "support-bundle <dest>", Args: cobra.ExactArgs(1), Short: "write a redacted support bundle (doctor report + config, no secrets)", RunE: func(c *cobra.Command, args []string) error {
+		report := doctor.New(a.cfg, a.store).Run(c.Context())
+		shares, e := a.store.Shares(c.Context())
+		if e != nil {
+			return e
+		}
+		services, e := a.store.Services(c.Context())
+		if e != nil {
+			return e
+		}
+		v, e := support.Create(args[0], a.cfg, report, shares, services)
+		if e != nil {
+			return e
+		}
+		return a.output(c, v)
+	}}
 }
 func (a *App) output(c *cobra.Command, v any) error {
 	if a.json {

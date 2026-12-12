@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/NolanCotter/gatepass/internal/config"
 	"github.com/NolanCotter/gatepass/internal/proxy"
@@ -20,10 +22,13 @@ type Provider struct {
 	Config config.Proxy
 	Binary string
 	API    *API
+	// HTTP performs route verification requests. Nil uses a default
+	// client with a 10s timeout.
+	HTTP *http.Client
 }
 
 func New(c config.Proxy) *Provider {
-	return &Provider{Config: c, Binary: "caddy", API: NewAPI(c.AdminAPI)}
+	return &Provider{Config: c, Binary: "caddy", API: NewAPI(c.AdminAPI), HTTP: &http.Client{Timeout: 10 * time.Second}}
 }
 func (p *Provider) ID() string { return "caddy" }
 func (p *Provider) PlanCreate(_ context.Context, sh state.Share, svc state.Service) ([]proxy.Change, error) {
@@ -100,6 +105,40 @@ func (p *Provider) Verify(_ context.Context, sh state.Share) error {
 		return fmt.Errorf("managed Caddy route missing: %w", err)
 	}
 	return nil
+}
+
+// VerifyRouteHTTP makes a live HTTPS request to the share hostname and
+// requires the authentication gateway to refuse it (401/403). A 200
+// means the upstream is being served without authentication; any
+// other status or a transport error means the route is not behaving
+// as configured. This is the full route check `shares verify` runs;
+// createShare deliberately does not gate on it (DNS/TLS propagation).
+func (p *Provider) VerifyRouteHTTP(ctx context.Context, sh state.Share) error {
+	return p.verifyURL(ctx, "https://"+sh.Hostname+"/")
+}
+
+func (p *Provider) verifyURL(ctx context.Context, rawURL string) error {
+	client := p.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("route verification request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return nil
+	case http.StatusOK:
+		return fmt.Errorf("route verification failed: %s served content without authentication (HTTP 200)", rawURL)
+	default:
+		return fmt.Errorf("route verification failed: %s returned HTTP %d, expected 401/403 from the authentication gateway", rawURL, resp.StatusCode)
+	}
 }
 func (p *Provider) validate(ctx context.Context) error {
 	if p.Config.Caddyfile == "" {

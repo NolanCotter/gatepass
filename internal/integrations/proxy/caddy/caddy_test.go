@@ -10,10 +10,47 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/NolanCotter/gatepass/internal/config"
 	"github.com/NolanCotter/gatepass/internal/state"
 )
+
+func TestVerifyRouteHTTPRequiresAuthRefusal(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		ok     bool
+	}{
+		{"unauthorized passes", http.StatusUnauthorized, true},
+		{"forbidden passes", http.StatusForbidden, true},
+		{"unauthenticated 200 fails", http.StatusOK, false},
+		{"missing route 404 fails", http.StatusNotFound, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+			p := New(config.Default().Proxy)
+			p.HTTP = srv.Client()
+			err := p.verifyURL(context.Background(), srv.URL)
+			if tc.ok && err != nil {
+				t.Fatalf("expected pass, got %v", err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatalf("expected failure for status %d", tc.status)
+			}
+		})
+	}
+	// Transport error (nothing listening) must fail, never pass.
+	p := New(config.Default().Proxy)
+	p.HTTP = &http.Client{Timeout: time.Second}
+	if err := p.verifyURL(context.Background(), "https://127.0.0.1:1/"); err == nil {
+		t.Fatal("expected failure for unreachable route")
+	}
+}
 
 func TestRouteStripsSpoofedHeaders(t *testing.T) {
 	p := New(config.Default().Proxy)
