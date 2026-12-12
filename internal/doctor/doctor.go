@@ -6,10 +6,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -57,6 +59,9 @@ type Runner struct {
 	CaddyBinary string
 	HTTP        *http.Client
 	Now         func() time.Time
+	// LookupHost resolves share hostnames for the DNS check. Nil uses
+	// the system resolver.
+	LookupHost func(ctx context.Context, host string) ([]string, error)
 }
 
 // New returns a Runner using real host dependencies.
@@ -172,6 +177,7 @@ func (r *Runner) Run(ctx context.Context) Report {
 	}
 
 	r.checkShares(ctx, add)
+	r.checkDNS(ctx, add)
 
 	report.OK = report.Failures() == 0
 	return report
@@ -241,6 +247,60 @@ func (r *Runner) checkShares(ctx context.Context, add func(string, string, strin
 		if orphans > 0 {
 			add("orphan_snippets", StatusWarn, fmt.Sprintf("%d untracked snippet(s); run gatepass repair to remove them", orphans))
 		}
+	}
+}
+
+// checkDNS verifies that active share hostnames resolve through the
+// system resolver. Unresolved names are a warning, not a failure:
+// split-horizon DNS and propagation delays make this diagnostic
+// rather than a hard gate.
+func (r *Runner) checkDNS(ctx context.Context, add func(string, string, string)) {
+	if r.Store == nil {
+		add("dns", StatusWarn, "skipped because the database is not open")
+		return
+	}
+	shares, err := r.Store.Shares(ctx)
+	if err != nil {
+		add("dns", StatusWarn, "could not list shares: "+err.Error())
+		return
+	}
+	lookup := r.LookupHost
+	if lookup == nil {
+		lookup = func(ctx context.Context, host string) ([]string, error) {
+			return net.DefaultResolver.LookupHost(ctx, host)
+		}
+	}
+	nowFn := r.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+	seen := map[string]bool{}
+	unresolved := []string{}
+	resolved := 0
+	for _, share := range shares {
+		if share.Status != "active" || !share.ExpiresAt.After(now) {
+			continue
+		}
+		host := strings.TrimSpace(share.Hostname)
+		if host == "" || seen[host] {
+			continue
+		}
+		seen[host] = true
+		addrs, err := lookup(ctx, host)
+		if err != nil || len(addrs) == 0 {
+			unresolved = append(unresolved, host)
+		} else {
+			resolved++
+		}
+	}
+	sort.Strings(unresolved)
+	if len(unresolved) > 0 {
+		add("dns", StatusWarn, fmt.Sprintf("%d hostname(s) do not resolve yet: %s", len(unresolved), strings.Join(unresolved, ", ")))
+	} else if resolved > 0 {
+		add("dns", StatusOK, fmt.Sprintf("%d active share hostname(s) resolve", resolved))
+	} else {
+		add("dns", StatusWarn, "no active share hostnames to resolve")
 	}
 }
 
