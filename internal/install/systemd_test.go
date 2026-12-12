@@ -41,6 +41,65 @@ func TestCaddyUnit(t *testing.T) {
 	}
 }
 
+func TestSystemUnitsUseMultiUserTarget(t *testing.T) {
+	daemon, err := DaemonUnitSystem("/usr/local/bin/gatepass", "/etc/gatepass/config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(daemon, "WantedBy=multi-user.target") || strings.Contains(daemon, "WantedBy=default.target") {
+		t.Fatalf("system daemon unit has the wrong install target:\n%s", daemon)
+	}
+	caddy, err := CaddyUnitSystem("/usr/bin/caddy", "/etc/caddy/Caddyfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(caddy, "WantedBy=multi-user.target") || strings.Contains(caddy, "WantedBy=default.target") {
+		t.Fatalf("system caddy unit has the wrong install target:\n%s", caddy)
+	}
+	if _, err := DaemonUnitSystem("relative/gatepass", "/etc/gatepass/config.yaml"); err == nil {
+		t.Fatal("expected relative binary rejection for the system unit")
+	}
+	if _, err := CaddyUnitSystem("/usr/bin/caddy", "relative/Caddyfile"); err == nil {
+		t.Fatal("expected relative caddyfile rejection for the system unit")
+	}
+}
+
+func TestRequireRoot(t *testing.T) {
+	if err := RequireRoot(0); err != nil {
+		t.Fatalf("root rejected: %v", err)
+	}
+	err := RequireRoot(1000)
+	if err == nil {
+		t.Fatal("expected non-root refusal")
+	}
+	for _, want := range []string{"sudo", SystemUnitDir} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal %q does not mention %q", err, want)
+		}
+	}
+}
+
+func TestSystemUnitsWriteToStagingDir(t *testing.T) {
+	// Non-root installs are exercised against a staging directory; the
+	// real /etc/systemd/system is only written after RequireRoot(0).
+	dir := t.TempDir()
+	daemon, err := DaemonUnitSystem("/usr/local/bin/gatepass", "/etc/gatepass/config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "gatepass.service")
+	if err := WriteUnit(path, daemon, false); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "WantedBy=multi-user.target") {
+		t.Fatalf("staged unit content:\n%s", b)
+	}
+}
+
 func TestWriteUnitRefusesOverwrite(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "systemd", "user", "gatepass.service")
 	if err := WriteUnit(path, "v1\n", false); err != nil {

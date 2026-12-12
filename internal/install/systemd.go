@@ -11,8 +11,32 @@ import (
 	"strings"
 )
 
+// SystemUnitDir is the system-wide unit directory written by
+// `gatepass install systemd --system`.
+const SystemUnitDir = "/etc/systemd/system"
+
+// RequireRoot rejects system-level installation when the process is not
+// root. euid is a parameter so callers can test the refusal without
+// touching /etc; pass os.Geteuid() at runtime.
+func RequireRoot(euid int) error {
+	if euid != 0 {
+		return fmt.Errorf("system-level installation writes to %s and requires root; re-run with sudo", SystemUnitDir)
+	}
+	return nil
+}
+
 // DaemonUnit renders the gatepass.service user unit.
 func DaemonUnit(binaryPath, configPath string) (string, error) {
+	return daemonUnit(binaryPath, configPath, "default.target")
+}
+
+// DaemonUnitSystem renders the gatepass.service system unit enabled at
+// boot for all users.
+func DaemonUnitSystem(binaryPath, configPath string) (string, error) {
+	return daemonUnit(binaryPath, configPath, "multi-user.target")
+}
+
+func daemonUnit(binaryPath, configPath, wantedBy string) (string, error) {
 	if !filepath.IsAbs(binaryPath) {
 		return "", fmt.Errorf("gatepass binary path must be absolute: %q", binaryPath)
 	}
@@ -33,7 +57,7 @@ func DaemonUnit(binaryPath, configPath string) (string, error) {
 		"PrivateTmp=true",
 		"",
 		"[Install]",
-		"WantedBy=default.target",
+		"WantedBy=" + wantedBy,
 		"",
 	}, "\n"), nil
 }
@@ -41,6 +65,15 @@ func DaemonUnit(binaryPath, configPath string) (string, error) {
 // CaddyUnit renders a caddy.service unit running GatePass's managed
 // Caddyfile. Only meaningful with proxy.mode=managed.
 func CaddyUnit(binaryPath, caddyfilePath string) (string, error) {
+	return caddyUnit(binaryPath, caddyfilePath, "default.target")
+}
+
+// CaddyUnitSystem renders the caddy.service system unit.
+func CaddyUnitSystem(binaryPath, caddyfilePath string) (string, error) {
+	return caddyUnit(binaryPath, caddyfilePath, "multi-user.target")
+}
+
+func caddyUnit(binaryPath, caddyfilePath, wantedBy string) (string, error) {
 	if !filepath.IsAbs(binaryPath) {
 		return "", fmt.Errorf("caddy binary path must be absolute: %q", binaryPath)
 	}
@@ -64,7 +97,7 @@ func CaddyUnit(binaryPath, caddyfilePath string) (string, error) {
 		"PrivateTmp=true",
 		"",
 		"[Install]",
-		"WantedBy=default.target",
+		"WantedBy=" + wantedBy,
 		"",
 	}, "\n"), nil
 }

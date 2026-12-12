@@ -509,11 +509,21 @@ func (a *App) supportBundle() *cobra.Command {
 }
 func (a *App) installCmd() *cobra.Command {
 	r := &cobra.Command{Use: "install", Short: "install service-manager units"}
-	systemd := &cobra.Command{Use: "systemd", Short: "write systemd user units for the daemon (plus Caddy in managed mode)", RunE: func(c *cobra.Command, _ []string) error {
+	systemd := &cobra.Command{Use: "systemd", Short: "write systemd units for the daemon (plus Caddy in managed mode)", RunE: func(c *cobra.Command, _ []string) error {
 		output, _ := c.Flags().GetString("output")
 		force, _ := c.Flags().GetBool("force")
 		withCaddy, _ := c.Flags().GetBool("caddy")
-		if output == "" {
+		system, _ := c.Flags().GetBool("system")
+		if system {
+			// --output is a staging escape hatch for review or
+			// packaging; the real system directory needs root.
+			if output == "" {
+				if e := install.RequireRoot(os.Geteuid()); e != nil {
+					return e
+				}
+				output = install.SystemUnitDir
+			}
+		} else if output == "" {
 			d, e := os.UserConfigDir()
 			if e != nil {
 				return e
@@ -531,7 +541,15 @@ func (a *App) installCmd() *cobra.Command {
 		if e != nil {
 			return e
 		}
-		unit, e := install.DaemonUnit(exe, cfgAbs)
+		daemonUnit := install.DaemonUnit
+		caddyUnit := install.CaddyUnit
+		hint := "enable with: systemctl --user daemon-reload && systemctl --user enable --now gatepass.service"
+		if system {
+			daemonUnit = install.DaemonUnitSystem
+			caddyUnit = install.CaddyUnitSystem
+			hint = "enable with: sudo systemctl daemon-reload && sudo systemctl enable --now gatepass.service"
+		}
+		unit, e := daemonUnit(exe, cfgAbs)
 		if e != nil {
 			return e
 		}
@@ -550,21 +568,22 @@ func (a *App) installCmd() *cobra.Command {
 			if e != nil {
 				return e
 			}
-			caddyUnit, e := install.CaddyUnit(caddyBin, caddyfileAbs)
+			caddyContent, e := caddyUnit(caddyBin, caddyfileAbs)
 			if e != nil {
 				return e
 			}
 			caddyPath := filepath.Join(output, "caddy.service")
-			if e := install.WriteUnit(caddyPath, caddyUnit, force); e != nil {
+			if e := install.WriteUnit(caddyPath, caddyContent, force); e != nil {
 				return e
 			}
 			files = append(files, caddyPath)
 		}
-		return a.output(c, map[string]any{"files": files, "hint": "enable with: systemctl --user daemon-reload && systemctl --user enable --now gatepass.service"})
+		return a.output(c, map[string]any{"files": files, "hint": hint})
 	}}
-	systemd.Flags().String("output", "", "unit output directory (default: ~/.config/systemd/user)")
+	systemd.Flags().String("output", "", "unit output directory (default: ~/.config/systemd/user, or /etc/systemd/system with --system)")
 	systemd.Flags().Bool("force", false, "overwrite existing unit files")
 	systemd.Flags().Bool("caddy", false, "also write a caddy.service unit (automatic in managed mode)")
+	systemd.Flags().Bool("system", false, "install system-wide units in /etc/systemd/system (requires root)")
 	r.AddCommand(systemd)
 	return r
 }
