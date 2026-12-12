@@ -49,7 +49,38 @@ func New() *App {
 		if e != nil {
 			return e
 		}
-		return tui.Run(cmd.OutOrStdout(), ss)
+		ctx := cmd.Context()
+		actions := tui.Actions{
+			Revoke: func(id string) (string, error) {
+				sh, e := a.store.Share(ctx, id)
+				if e != nil {
+					return "", e
+				}
+				if e := caddy.New(a.cfg.Proxy).ApplyRemove(ctx, sh); e != nil {
+					return "", e
+				}
+				if e := a.store.RevokeShare(ctx, sh.ID); e != nil {
+					return "", e
+				}
+				_ = a.store.Audit(ctx, state.AuditEvent{Type: "share_revoked", ShareID: sh.ID, Result: "success", Actor: "tui", Metadata: "{}"})
+				return "revoked " + sh.Hostname, nil
+			},
+			Extend: func(id string) (state.Share, error) {
+				sh, e := a.store.Share(ctx, id)
+				if e != nil {
+					return state.Share{}, e
+				}
+				d := durationOr("", a.cfg.Shares.DefaultExpiration)
+				if d <= 0 {
+					return state.Share{}, fmt.Errorf("shares.default_expiration must be positive")
+				}
+				if e := a.store.ExtendShare(ctx, id, sh.ExpiresAt.Add(d)); e != nil {
+					return state.Share{}, e
+				}
+				return a.store.Share(ctx, id)
+			},
+		}
+		return tui.RunWithActions(cmd.OutOrStdout(), ss, actions)
 	}
 	a.root = r
 	return a

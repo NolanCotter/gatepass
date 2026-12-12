@@ -107,6 +107,35 @@ func TestVerifyRouteHTTPRequiresAuthRefusal(t *testing.T) {
 			}
 		})
 	}
+	// The daemon's unauthenticated response is a redirect to the
+	// access page; that is a gated route, not an open one. Other
+	// redirects are not accepted.
+	redirectCases := []struct {
+		name     string
+		location string
+		ok       bool
+	}{
+		{"gatepass access redirect passes", "/_gatepass/access/share-1", true},
+		{"foreign redirect fails", "https://example.com/", false},
+	}
+	for _, tc := range redirectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Location", tc.location)
+				w.WriteHeader(http.StatusFound)
+			}))
+			defer srv.Close()
+			p := New(config.Default().Proxy)
+			p.HTTP = srv.Client()
+			err := p.verifyURL(context.Background(), srv.URL)
+			if tc.ok && err != nil {
+				t.Fatalf("expected pass, got %v", err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatalf("expected failure for redirect to %s", tc.location)
+			}
+		})
+	}
 	// Transport error (nothing listening) must fail, never pass.
 	p := New(config.Default().Proxy)
 	p.HTTP = &http.Client{Timeout: time.Second}

@@ -156,7 +156,9 @@ func (p *Provider) Verify(_ context.Context, sh state.Share) error {
 }
 
 // VerifyRouteHTTP makes a live HTTPS request to the share hostname and
-// requires the authentication gateway to refuse it (401/403). A 200
+// requires the authentication gateway to refuse it: either a direct
+// 401/403, or a redirect to the GatePass access page (the daemon's
+// unauthenticated response, passed through by forward_auth). A 200
 // means the upstream is being served without authentication; any
 // other status or a transport error means the route is not behaving
 // as configured. This is the full route check `shares verify` runs;
@@ -166,9 +168,15 @@ func (p *Provider) VerifyRouteHTTP(ctx context.Context, sh state.Share) error {
 }
 
 func (p *Provider) verifyURL(ctx context.Context, rawURL string) error {
-	client := p.HTTP
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+	base := p.HTTP
+	if base == nil {
+		base = &http.Client{Timeout: 10 * time.Second}
+	}
+	// Never follow redirects: the first response is the verdict, and
+	// following the access-page redirect would mask the gate.
+	client := *base
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -179,13 +187,15 @@ func (p *Provider) verifyURL(ctx context.Context, rawURL string) error {
 		return fmt.Errorf("route verification request failed: %w", err)
 	}
 	defer resp.Body.Close()
-	switch resp.StatusCode {
-	case http.StatusUnauthorized, http.StatusForbidden:
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		return nil
-	case http.StatusOK:
+	case resp.StatusCode >= 300 && resp.StatusCode < 400 && strings.Contains(resp.Header.Get("Location"), "/_gatepass/access/"):
+		return nil
+	case resp.StatusCode == http.StatusOK:
 		return fmt.Errorf("route verification failed: %s served content without authentication (HTTP 200)", rawURL)
 	default:
-		return fmt.Errorf("route verification failed: %s returned HTTP %d, expected 401/403 from the authentication gateway", rawURL, resp.StatusCode)
+		return fmt.Errorf("route verification failed: %s returned HTTP %d, expected 401/403 or a redirect to the GatePass access page", rawURL, resp.StatusCode)
 	}
 }
 func (p *Provider) validate(ctx context.Context) error {
