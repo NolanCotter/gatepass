@@ -11,6 +11,7 @@ import (
 	"github.com/NolanCotter/gatepass/internal/config"
 	"github.com/NolanCotter/gatepass/internal/discovery"
 	"github.com/NolanCotter/gatepass/internal/doctor"
+	"github.com/NolanCotter/gatepass/internal/install"
 	"github.com/NolanCotter/gatepass/internal/integrations/proxy/caddy"
 	"github.com/NolanCotter/gatepass/internal/networking"
 	"github.com/NolanCotter/gatepass/internal/state"
@@ -21,6 +22,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -41,7 +43,7 @@ func New() *App {
 	r.PersistentFlags().BoolVar(&a.json, "json", false, "write machine-readable output")
 	r.PersistentFlags().BoolVar(&a.dryRun, "dry-run", false, "plan changes without applying")
 	r.PersistentFlags().BoolVar(&a.nonInteractive, "non-interactive", false, "never prompt")
-	r.AddCommand(a.initCmd(), a.services(), a.shares(), a.daemon(), a.status(), a.database(), a.discover(), a.version(), a.supportBundle())
+	r.AddCommand(a.initCmd(), a.services(), a.shares(), a.daemon(), a.status(), a.database(), a.discover(), a.version(), a.supportBundle(), a.installCmd())
 	r.RunE = func(cmd *cobra.Command, args []string) error {
 		ss, e := a.store.Shares(cmd.Context())
 		if e != nil {
@@ -412,6 +414,67 @@ func (a *App) supportBundle() *cobra.Command {
 		}
 		return a.output(c, v)
 	}}
+}
+func (a *App) installCmd() *cobra.Command {
+	r := &cobra.Command{Use: "install", Short: "install service-manager units"}
+	systemd := &cobra.Command{Use: "systemd", Short: "write systemd user units for the daemon (plus Caddy in managed mode)", RunE: func(c *cobra.Command, _ []string) error {
+		output, _ := c.Flags().GetString("output")
+		force, _ := c.Flags().GetBool("force")
+		withCaddy, _ := c.Flags().GetBool("caddy")
+		if output == "" {
+			d, e := os.UserConfigDir()
+			if e != nil {
+				return e
+			}
+			output = filepath.Join(d, "systemd", "user")
+		}
+		exe, e := os.Executable()
+		if e != nil {
+			return e
+		}
+		if exe, e = filepath.Abs(exe); e != nil {
+			return e
+		}
+		cfgAbs, e := filepath.Abs(a.configPath)
+		if e != nil {
+			return e
+		}
+		unit, e := install.DaemonUnit(exe, cfgAbs)
+		if e != nil {
+			return e
+		}
+		files := []string{}
+		daemonPath := filepath.Join(output, "gatepass.service")
+		if e := install.WriteUnit(daemonPath, unit, force); e != nil {
+			return e
+		}
+		files = append(files, daemonPath)
+		if withCaddy || a.cfg.Proxy.Mode == "managed" {
+			caddyBin, e := exec.LookPath("caddy")
+			if e != nil {
+				return fmt.Errorf("caddy binary not found in PATH (required for the Caddy unit): %w", e)
+			}
+			caddyfileAbs, e := filepath.Abs(a.cfg.Proxy.Caddyfile)
+			if e != nil {
+				return e
+			}
+			caddyUnit, e := install.CaddyUnit(caddyBin, caddyfileAbs)
+			if e != nil {
+				return e
+			}
+			caddyPath := filepath.Join(output, "caddy.service")
+			if e := install.WriteUnit(caddyPath, caddyUnit, force); e != nil {
+				return e
+			}
+			files = append(files, caddyPath)
+		}
+		return a.output(c, map[string]any{"files": files, "hint": "enable with: systemctl --user daemon-reload && systemctl --user enable --now gatepass.service"})
+	}}
+	systemd.Flags().String("output", "", "unit output directory (default: ~/.config/systemd/user)")
+	systemd.Flags().Bool("force", false, "overwrite existing unit files")
+	systemd.Flags().Bool("caddy", false, "also write a caddy.service unit (automatic in managed mode)")
+	r.AddCommand(systemd)
+	return r
 }
 func (a *App) output(c *cobra.Command, v any) error {
 	if a.json {
