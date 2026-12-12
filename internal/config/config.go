@@ -104,8 +104,8 @@ func (c Config) Validate() error {
 	if c.Proxy.Provider != "caddy" {
 		return fmt.Errorf("proxy.provider: only caddy is supported in version 1")
 	}
-	if c.Proxy.Mode != "existing" {
-		return fmt.Errorf("proxy.mode: managed Caddy installation is not implemented; use existing")
+	if c.Proxy.Mode != "existing" && c.Proxy.Mode != "managed" {
+		return fmt.Errorf("proxy.mode: must be \"existing\" (operator-managed Caddyfile) or \"managed\" (GatePass-written Caddyfile that imports the managed snippets)")
 	}
 	if c.Proxy.AdminAPI != "" {
 		u, err := url.Parse(c.Proxy.AdminAPI)

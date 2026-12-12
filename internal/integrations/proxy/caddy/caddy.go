@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -77,7 +78,54 @@ func (p *Provider) Reload(ctx context.Context) error {
 	return p.reloadBinary(ctx)
 }
 
+// ManagedCaddyfile returns the GatePass-written Caddyfile content used
+// in proxy.mode=managed: a global admin block plus an import of every
+// managed share snippet.
+func (p *Provider) ManagedCaddyfile() string {
+	admin := "admin off"
+	if p.Config.AdminAPI != "" {
+		if u, err := url.Parse(p.Config.AdminAPI); err == nil && u.Host != "" {
+			admin = "admin " + u.Host
+		}
+	}
+	return fmt.Sprintf(`# GatePass-managed Caddyfile. Do not edit; GatePass regenerates it in managed mode.
+{
+	%s
+}
+
+import %s
+`, admin, filepath.Join(p.Config.ManagedDirectory, "*.caddy"))
+}
+
+// EnsureManagedCaddyfile materializes the managed Caddyfile. It is a
+// no-op in existing mode, idempotent when the file already matches,
+// and refuses to overwrite a differing pre-existing file.
+func (p *Provider) EnsureManagedCaddyfile() error {
+	if p.Config.Mode != "managed" {
+		return nil
+	}
+	if p.Config.Caddyfile == "" {
+		return fmt.Errorf("caddyfile is required in managed mode")
+	}
+	desired := p.ManagedCaddyfile()
+	if existing, err := os.ReadFile(p.Config.Caddyfile); err == nil {
+		if string(existing) == desired {
+			return nil
+		}
+		return fmt.Errorf("refusing to overwrite existing Caddyfile %s in managed mode; remove it or set proxy.mode to existing", p.Config.Caddyfile)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p.Config.Caddyfile), 0750); err != nil {
+		return err
+	}
+	return atomic(p.Config.Caddyfile, []byte(desired), 0640)
+}
+
 func (p *Provider) ApplyCreate(ctx context.Context, sh state.Share, svc state.Service) (proxy.Result, error) {
+	if err := p.EnsureManagedCaddyfile(); err != nil {
+		return proxy.Result{}, err
+	}
 	if err := p.Write(sh, svc); err != nil {
 		return proxy.Result{}, err
 	}

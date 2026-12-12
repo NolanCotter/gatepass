@@ -16,6 +16,69 @@ import (
 	"github.com/NolanCotter/gatepass/internal/state"
 )
 
+func TestManagedCaddyfileLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	managedDir := filepath.Join(dir, "snippets")
+	caddyfile := filepath.Join(dir, "Caddyfile")
+	cfg := config.Default().Proxy
+	cfg.Mode = "managed"
+	cfg.Caddyfile = caddyfile
+	cfg.ManagedDirectory = managedDir
+	cfg.AdminAPI = "http://127.0.0.1:2019"
+	p := New(cfg)
+
+	if err := p.EnsureManagedCaddyfile(); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(caddyfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(content)
+	for _, want := range []string{"admin 127.0.0.1:2019", "import " + filepath.Join(managedDir, "*.caddy")} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("managed Caddyfile missing %q:\n%s", want, s)
+		}
+	}
+	// Idempotent when content already matches.
+	if err := p.EnsureManagedCaddyfile(); err != nil {
+		t.Fatalf("second ensure: %v", err)
+	}
+	// Foreign pre-existing file is refused, never overwritten.
+	foreign := filepath.Join(dir, "ForeignCaddyfile")
+	if err := os.WriteFile(foreign, []byte("operator owned\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Caddyfile = foreign
+	p2 := New(cfg)
+	if err := p2.EnsureManagedCaddyfile(); err == nil || !strings.Contains(err.Error(), "refusing to overwrite") {
+		t.Fatalf("expected refusal, got %v", err)
+	}
+	after, _ := os.ReadFile(foreign)
+	if string(after) != "operator owned\n" {
+		t.Fatalf("foreign Caddyfile was modified: %q", after)
+	}
+}
+
+func TestManagedCaddyfileAdminOffWhenDisabled(t *testing.T) {
+	cfg := config.Default().Proxy
+	cfg.Mode = "managed"
+	cfg.AdminAPI = ""
+	p := New(cfg)
+	if got := p.ManagedCaddyfile(); !strings.Contains(got, "admin off") {
+		t.Fatalf("expected admin off, got:\n%s", got)
+	}
+	// Existing mode: EnsureManagedCaddyfile is a no-op.
+	cfg.Mode = "existing"
+	cfg.Caddyfile = filepath.Join(t.TempDir(), "Caddyfile")
+	if err := New(cfg).EnsureManagedCaddyfile(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(cfg.Caddyfile); !os.IsNotExist(err) {
+		t.Fatal("existing mode must not write a Caddyfile")
+	}
+}
+
 func TestVerifyRouteHTTPRequiresAuthRefusal(t *testing.T) {
 	cases := []struct {
 		name   string

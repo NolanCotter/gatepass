@@ -32,11 +32,15 @@ func TestAdminAPIValidation(t *testing.T) {
 		t.Fatalf("https admin API should validate: %v", err)
 	}
 }
-func TestManagedModeIsNotAdvertised(t *testing.T) {
+func TestManagedModeIsAcceptedAndBogusRejected(t *testing.T) {
 	c := Default()
 	c.Proxy.Mode = "managed"
+	if err := c.Validate(); err != nil {
+		t.Fatalf("managed mode should validate: %v", err)
+	}
+	c.Proxy.Mode = "bogus"
 	if c.Validate() == nil {
-		t.Fatal("expected managed mode to be rejected until it is implemented")
+		t.Fatal("expected bogus mode to be rejected")
 	}
 }
 func TestDockerSocketRequiredWhenEnabled(t *testing.T) {

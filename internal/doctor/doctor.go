@@ -123,7 +123,11 @@ func (r *Runner) Run(ctx context.Context) Report {
 
 	caddyfileOK := false
 	if info, err := os.Stat(r.Config.Proxy.Caddyfile); err != nil {
-		add("caddyfile", StatusFail, err.Error())
+		if r.Config.Proxy.Mode == "managed" {
+			add("caddyfile", StatusWarn, "managed Caddyfile does not exist yet; GatePass generates it on the first share apply")
+		} else {
+			add("caddyfile", StatusFail, err.Error())
+		}
 	} else if info.IsDir() {
 		add("caddyfile", StatusFail, "path is a directory")
 	} else {
