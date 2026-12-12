@@ -247,6 +247,105 @@ func (a *App) shares() *cobra.Command {
 	r.AddCommand(create, list, show, revoke, extend, rotate, sessions, revokeSession, verify)
 	return r
 }
+
+// shareRequest is the validated input shared by the CLI flags and the
+// TUI creation wizard. Zero maximum devices/uses mean "use the
+// configured default" / "unlimited".
+type shareRequest struct {
+	service, hostname, expires  string
+	maximumDevices, maximumUses int
+	allowedCIDRs                []string
+}
+
+// shareResult is what callers need after a successful creation.
+type shareResult struct {
+	share      state.Share
+	url        string
+	accessCode string
+}
+
+// prepareShare validates a request and builds the pending share plus a
+// fresh access code without touching the store or Caddy. Callers either
+// stop here (dry run) or hand the result to activateShare.
+func (a *App) prepareShare(ctx context.Context, req shareRequest) (state.Share, state.Service, string, error) {
+	if req.service == "" || req.hostname == "" {
+		return state.Share{}, state.Service{}, "", errors.New("--service and --hostname are required")
+	}
+	svc, e := a.store.Service(ctx, req.service)
+	if e != nil {
+		return state.Share{}, state.Service{}, "", e
+	}
+	if svc.Sensitive {
+		return state.Share{}, state.Service{}, "", errors.New("service is classified sensitive; sharing is blocked")
+	}
+	d := durationOr(req.expires, a.cfg.Shares.DefaultExpiration)
+	if d <= 0 {
+		return state.Share{}, state.Service{}, "", errors.New("--expires must be positive")
+	}
+	max := req.maximumDevices
+	if max == 0 {
+		max = a.cfg.Shares.DefaultMaximumDevices
+	}
+	if max < 0 {
+		return state.Share{}, state.Service{}, "", errors.New("--maximum-devices cannot be negative")
+	}
+	for _, v := range req.allowedCIDRs {
+		if _, e := netip.ParsePrefix(v); e != nil {
+			return state.Share{}, state.Service{}, "", fmt.Errorf("--allowed-cidr: %w", e)
+		}
+	}
+	if req.maximumUses < 0 {
+		return state.Share{}, state.Service{}, "", errors.New("--maximum-uses cannot be negative")
+	}
+	id, e := auth.NewToken(9)
+	if e != nil {
+		return state.Share{}, state.Service{}, "", e
+	}
+	code, e := auth.NewCode()
+	if e != nil {
+		return state.Share{}, state.Service{}, "", e
+	}
+	hash, e := auth.HashCode(code)
+	if e != nil {
+		return state.Share{}, state.Service{}, "", e
+	}
+	now := time.Now()
+	sh := state.Share{ID: id, ServiceID: svc.ID, Hostname: strings.ToLower(req.hostname), Status: "pending", CredentialHash: hash, CreatedAt: now, ExpiresAt: now.Add(d), MaximumDevices: max, AllowedCIDRs: req.allowedCIDRs, RequireHTTPS: a.cfg.Shares.RequireHTTPS}
+	if req.maximumUses > 0 {
+		uses := req.maximumUses
+		sh.MaximumUses = &uses
+	}
+	if _, e := caddy.New(a.cfg.Proxy).PlanCreate(ctx, sh, svc); e != nil {
+		return state.Share{}, state.Service{}, "", e
+	}
+	return sh, svc, code, nil
+}
+
+// activateShare persists a prepared share, applies the Caddy route,
+// verifies the snippet, and records the audit event. On apply or
+// verification failure the share is marked failed and any applied
+// route is rolled back.
+func (a *App) activateShare(ctx context.Context, sh state.Share, svc state.Service, code, actor string) (shareResult, error) {
+	p := caddy.New(a.cfg.Proxy)
+	if e := a.store.CreateShare(ctx, sh, filepath.Join(a.cfg.Proxy.ManagedDirectory, "share_"+sh.ID+".caddy")); e != nil {
+		return shareResult{}, e
+	}
+	if _, e := p.ApplyCreate(ctx, sh, svc); e != nil {
+		_ = a.store.SetShareStatus(ctx, sh.ID, "failed")
+		return shareResult{}, fmt.Errorf("apply failed and persisted share marked failed: %w", e)
+	}
+	if e := p.Verify(ctx, sh); e != nil {
+		_ = p.ApplyRemove(ctx, sh)
+		_ = a.store.SetShareStatus(ctx, sh.ID, "failed")
+		return shareResult{}, fmt.Errorf("verification failed; route rollback attempted: %w", e)
+	}
+	if e := a.store.SetShareStatus(ctx, sh.ID, "active"); e != nil {
+		return shareResult{}, e
+	}
+	_ = a.store.Audit(ctx, state.AuditEvent{Type: "share_created", ShareID: sh.ID, ServiceID: svc.ID, Result: "success", Actor: actor, Metadata: "{}"})
+	return shareResult{share: sh, url: "https://" + sh.Hostname, accessCode: code}, nil
+}
+
 func (a *App) createShare(c *cobra.Command, _ []string) error {
 	serviceID, _ := c.Flags().GetString("service")
 	host, _ := c.Flags().GetString("hostname")
@@ -261,71 +360,18 @@ func (a *App) createShare(c *cobra.Command, _ []string) error {
 	if a.nonInteractive && !approve {
 		return errors.New("--approve is required with --non-interactive")
 	}
-	svc, e := a.store.Service(c.Context(), serviceID)
+	sh, svc, code, e := a.prepareShare(c.Context(), shareRequest{service: serviceID, hostname: host, expires: expiresRaw, maximumDevices: max, maximumUses: uses, allowedCIDRs: cidrs})
 	if e != nil {
-		return e
-	}
-	if svc.Sensitive {
-		return errors.New("service is classified sensitive; sharing is blocked")
-	}
-	d := durationOr(expiresRaw, a.cfg.Shares.DefaultExpiration)
-	if d <= 0 {
-		return errors.New("--expires must be positive")
-	}
-	if max == 0 {
-		max = a.cfg.Shares.DefaultMaximumDevices
-	}
-	if max < 0 {
-		return errors.New("--maximum-devices cannot be negative")
-	}
-	for _, v := range cidrs {
-		if _, e := netip.ParsePrefix(v); e != nil {
-			return fmt.Errorf("--allowed-cidr: %w", e)
-		}
-	}
-	if uses < 0 {
-		return errors.New("--maximum-uses cannot be negative")
-	}
-	id, e := auth.NewToken(9)
-	if e != nil {
-		return e
-	}
-	code, e := auth.NewCode()
-	if e != nil {
-		return e
-	}
-	hash, e := auth.HashCode(code)
-	if e != nil {
-		return e
-	}
-	sh := state.Share{ID: id, ServiceID: svc.ID, Hostname: strings.ToLower(host), Status: "pending", CredentialHash: hash, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(d), MaximumDevices: max, AllowedCIDRs: cidrs, RequireHTTPS: a.cfg.Shares.RequireHTTPS}
-	if uses > 0 {
-		sh.MaximumUses = &uses
-	}
-	p := caddy.New(a.cfg.Proxy)
-	if _, e := p.PlanCreate(c.Context(), sh, svc); e != nil {
 		return e
 	}
 	if a.dryRun {
 		return a.output(c, map[string]any{"plan": "create protected Caddy route", "share": sh})
 	}
-	if e = a.store.CreateShare(c.Context(), sh, filepath.Join(a.cfg.Proxy.ManagedDirectory, "share_"+id+".caddy")); e != nil {
+	res, e := a.activateShare(c.Context(), sh, svc, code, "operator")
+	if e != nil {
 		return e
 	}
-	if _, e = p.ApplyCreate(c.Context(), sh, svc); e != nil {
-		_ = a.store.SetShareStatus(c.Context(), id, "failed")
-		return fmt.Errorf("apply failed and persisted share marked failed: %w", e)
-	}
-	if e = p.Verify(c.Context(), sh); e != nil {
-		_ = p.ApplyRemove(c.Context(), sh)
-		_ = a.store.SetShareStatus(c.Context(), id, "failed")
-		return fmt.Errorf("verification failed; route rollback attempted: %w", e)
-	}
-	if e = a.store.SetShareStatus(c.Context(), id, "active"); e != nil {
-		return e
-	}
-	_ = a.store.Audit(c.Context(), state.AuditEvent{Type: "share_created", ShareID: id, ServiceID: svc.ID, Result: "success", Actor: "operator", Metadata: "{}"})
-	return a.output(c, map[string]any{"id": id, "url": "https://" + sh.Hostname, "access_code": code, "expires_at": sh.ExpiresAt})
+	return a.output(c, map[string]any{"id": res.share.ID, "url": res.url, "access_code": res.accessCode, "expires_at": res.share.ExpiresAt})
 }
 func (a *App) revokeShare(c *cobra.Command, x []string) error {
 	sh, e := a.store.Share(c.Context(), x[0])
