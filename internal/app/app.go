@@ -79,6 +79,21 @@ func New() *App {
 				}
 				return a.store.Share(ctx, id)
 			},
+			Create: func(req tui.CreateRequest) (tui.CreateResult, error) {
+				sh, svc, code, e := a.prepareShare(ctx, shareRequest{service: req.Service, hostname: req.Hostname, expires: req.Expiry, maximumDevices: req.MaximumDevices})
+				if e != nil {
+					return tui.CreateResult{}, e
+				}
+				res, e := a.activateShare(ctx, sh, svc, code, "tui")
+				if e != nil {
+					return tui.CreateResult{}, e
+				}
+				created, e := a.store.Share(ctx, res.share.ID)
+				if e != nil {
+					return tui.CreateResult{}, e
+				}
+				return tui.CreateResult{Share: created, URL: res.url, AccessCode: res.accessCode}, nil
+			},
 		}
 		return tui.RunWithActions(cmd.OutOrStdout(), ss, actions)
 	}
