@@ -10,4 +10,7 @@
 - [x] Support bundles (`gatepass support-bundle`): doctor report + redacted config + credential-free listings in a 0600 zip.
 - [x] Service-manager installer: `gatepass install systemd` writes daemon unit files (plus a Caddy unit in managed mode), refuse-overwrite by default.
 - [x] Dashboard workflow views: share detail (enter), confirmed revoke (x/y), and extend (e) in the TUI, delegating mutations to the app layer.
-- [ ] Remaining: interactive share *creation* wizard in the TUI (CLI `--approve` flow exists), system-level (non-user) systemd installation, and applying the generated units is operator-side (`systemctl --user enable`).
+- [x] Interactive share creation wizard in the TUI (`c`): service/hostname/expiry/devices prompts, review step, and app-layer delegation through the same prepare/activate path as the CLI `--approve` flow; unit-tested model driving.
+- [x] System-level systemd installation (`gatepass install systemd --system`): `gatepass.service` (+ managed-mode `caddy.service`) written to `/etc/systemd/system` with `WantedBy=multi-user.target`, early `run with sudo` refusal when euid != 0. Generation, refusal, and staging paths tested; nothing is written to `/etc` in tests.
+- [x] Repeatable live route harness (`scripts/e2e-route.sh`): host-network Caddy container, `docker exec` validate/adapt wrapper, real daemon, create/verify/revoke/cleanup. Passing live.
+- [ ] Remaining: applying the generated units is operator-side (`systemctl --user enable`, or `sudo systemctl enable` for `--system`); there is no in-product activation. Next actions: add a `--enable` variant that shells out to `systemctl` only when explicitly requested, and non-systemd backends (launchd, OpenRC) if the deployment target needs them.
