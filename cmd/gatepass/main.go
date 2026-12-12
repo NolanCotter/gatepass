@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/gatepass/gatepass/internal/app"
+	"github.com/NolanCotter/gatepass/internal/app"
 )
 
 func main() {

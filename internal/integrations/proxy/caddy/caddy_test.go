@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatepass/gatepass/internal/config"
-	"github.com/gatepass/gatepass/internal/state"
+	"github.com/NolanCotter/gatepass/internal/config"
+	"github.com/NolanCotter/gatepass/internal/state"
 )
 
 func TestRouteStripsSpoofedHeaders(t *testing.T) {

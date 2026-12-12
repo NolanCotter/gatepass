@@ -13,10 +13,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatepass/gatepass/internal/config"
-	"github.com/gatepass/gatepass/internal/discovery"
-	"github.com/gatepass/gatepass/internal/integrations/proxy/caddy"
-	"github.com/gatepass/gatepass/internal/state"
+	"github.com/NolanCotter/gatepass/internal/config"
+	"github.com/NolanCotter/gatepass/internal/discovery"
+	"github.com/NolanCotter/gatepass/internal/integrations/proxy/caddy"
+	"github.com/NolanCotter/gatepass/internal/state"
 )
 
 const (

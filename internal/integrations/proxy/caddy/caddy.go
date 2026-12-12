@@ -11,9 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/gatepass/gatepass/internal/config"
-	"github.com/gatepass/gatepass/internal/proxy"
-	"github.com/gatepass/gatepass/internal/state"
+	"github.com/NolanCotter/gatepass/internal/config"
+	"github.com/NolanCotter/gatepass/internal/proxy"
+	"github.com/NolanCotter/gatepass/internal/state"
 )
 
 type Provider struct {

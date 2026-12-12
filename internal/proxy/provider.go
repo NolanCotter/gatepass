@@ -2,7 +2,7 @@ package proxy
 
 import (
 	"context"
-	"github.com/gatepass/gatepass/internal/state"
+	"github.com/NolanCotter/gatepass/internal/state"
 )
 
 type Change struct{ Description string }

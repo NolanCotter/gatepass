@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatepass/gatepass/internal/networking"
+	"github.com/NolanCotter/gatepass/internal/networking"
 )
 
 // DefaultSocket is the conventional Docker Engine API endpoint.

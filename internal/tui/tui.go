@@ -3,10 +3,10 @@ package tui
 
 import (
 	"fmt"
+	"github.com/NolanCotter/gatepass/internal/state"
 	"github.com/charmbracelet/bubbles/table"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-	"github.com/gatepass/gatepass/internal/state"
 	"io"
 )
 
